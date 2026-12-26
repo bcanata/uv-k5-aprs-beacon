@@ -483,29 +483,27 @@ var K5 = (function () {
       pl[10] = chunkCount & 0xFF; pl[11] = (chunkCount >> 8) & 0xFF;
       pl[12] = dlen & 0xFF; pl[13] = (dlen >> 8) & 0xFF;
       pl.set(data, 16);
-      // Re-send rather than give up. The bootloader beacons continuously while
-      // it waits, and a chunk sent into the middle of one is simply lost — most
-      // often the very first, right after the version handshake, which is why
-      // flashing "usually works after a few tries". A chunk carries its own
-      // index, so re-sending one the radio already took is harmless: it just
-      // acks it again.
+      // Wait on the clock, not on a count of frames: beacons that piled up in
+      // the port buffer while the page sat idle used to use up the count at
+      // once, so chunk 0 was re-sent while its ack was still queued behind them.
+      // Re-send if a chunk really went missing, and skip the late duplicate acks
+      // a re-send can leave behind (issue #8: "chunk mismatch 0 != 1").
       var ack = null;
       for (var attempt = 0; attempt < 3 && !ack; attempt++) {
-        this.rx = new Uint8Array(0);
         await this.t.send(frameRaw(pl));
-        var tries = 0;
-        while (tries++ < 15) {
-          var p = await this.readFrame(2000);
+        var deadline = Date.now() + 3000;
+        while (!ack && Date.now() < deadline) {
+          var p = await this.readFrame(deadline - Date.now());
           if (!p) break;
-          var id = p[0] | (p[1] << 8);
-          if (id === 0x0518) continue;       // beacon, ignore
-          ack = p; break;
+          if ((p[0] | (p[1] << 8)) !== 0x051A) continue;   // beacon, ignore
+          var got = p[8] | (p[9] << 8);
+          if (got < n) continue;                            // duplicate ack of an earlier chunk
+          if (got !== n) throw new Error("chunk mismatch " + got + " != " + n);
+          ack = p;
         }
       }
       if (!ack) throw new Error("no ack for chunk " + n);
-      if ((ack[0] | (ack[1] << 8)) !== 0x051A || ack[10] !== 0) throw new Error("chunk " + n + " failed");
-      var got = ack[8] | (ack[9] << 8);
-      if (got !== n) throw new Error("chunk mismatch " + got + " != " + n);
+      if (ack[10] !== 0) throw new Error("chunk " + n + " failed");
       if (onProgress) onProgress(n + 1, chunkCount);
     }
     return true;
